@@ -1,0 +1,10 @@
+/Python.xcframework/
+/pysupport/
+/build/
+/build_game/
+/BangBang.xcodeproj/
+/Payload/
+*.ipa
+py.tar.gz
+__pycache__/
+.DS_Store

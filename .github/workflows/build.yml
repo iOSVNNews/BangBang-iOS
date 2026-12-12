@@ -1,0 +1,134 @@
+name: Build IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths-ignore: ['**.md']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-ipa
+  cancel-in-progress: false
+
+env:
+  GAME_REPO: https://github.com/VuongGiaKayn98/BangBang_Offline
+  GAME_SHA: c1cf0f2bec9a35ee16066c47800703027d9b80e2
+  PY_TAG: 3.13-b19
+  PY_ASSET: Python-3.13-iOS-support.b19.tar.gz
+
+jobs:
+  packs:
+    name: Game data packs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch original game (pinned commit)
+        run: |
+          git init -q game
+          git -C game remote add origin "$GAME_REPO"
+          git -C game fetch -q --depth 1 origin "$GAME_SHA"
+          git -C game checkout -q FETCH_HEAD
+          du -sh game/www game/server game/data
+
+      - name: Build or reuse resource packs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          SHORT="${GAME_SHA:0:7}"
+          TAG="res-$SHORT"
+          mkdir -p out
+          if gh release view "$TAG" >/dev/null 2>&1 && gh release download "$TAG" -p packs.json -D out; then
+            echo "Reusing packs from release $TAG"
+          else
+            gh release delete "$TAG" -y --cleanup-tag >/dev/null 2>&1 || true
+            python3 scripts/pack_www.py game out "$SHORT" \
+              "https://github.com/${GITHUB_REPOSITORY}/releases/download/$TAG" 900
+            gh release create "$TAG" out/*.zip --latest=false \
+              --title "Dữ liệu game $SHORT (app tự tải, không cần tải tay)" \
+              --notes "Gói tài nguyên www của BangBang_Offline commit $SHORT. App BangBang tự tải các file này ở lần mở đầu tiên."
+            gh release upload "$TAG" out/packs.json
+          fi
+          cat out/packs.json | head -c 600
+
+      - name: Collect server + sample save
+        run: |
+          mkdir -p core
+          cp -R game/server game/data core/
+          rm -rf core/server/native/*.so core/server/native/*.pyd core/server/native/*.dll
+          find core -name '__pycache__' -type d -prune -exec rm -rf {} +
+          cp out/packs.json core/packs.json
+          echo "${GAME_SHA:0:7}" > core/VERSION
+          du -sh core
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: game-core
+          path: core
+          retention-days: 3
+
+  ipa:
+    name: Build IPA
+    needs: packs
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: game-core
+          path: build_game
+
+      - name: Python for iOS (BeeWare Python-Apple-support)
+        run: |
+          curl -fsSL -o py.tar.gz "https://github.com/beeware/Python-Apple-support/releases/download/$PY_TAG/$PY_ASSET"
+          mkdir pysupport && tar xzf py.tar.gz -C pysupport
+          mv pysupport/Python.xcframework ./Python.xcframework
+          cat pysupport/VERSIONS
+
+      - name: Generate Xcode project
+        run: |
+          brew install xcodegen >/dev/null
+          xcodegen generate
+          xcodebuild -version
+
+      - name: Build
+        run: |
+          set -o pipefail
+          xcodebuild -project BangBang.xcodeproj -target BangBang -configuration Release \
+            -sdk iphoneos ARCHS=arm64 ONLY_ACTIVE_ARCH=NO SYMROOT="$PWD/build" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            CURRENT_PROJECT_VERSION=${{ github.run_number }} build | tee xcodebuild.log | grep -E 'error:|warning: .*BangBang|BUILD|Installed game|Python stdlib' || true
+          test -d build/Release-iphoneos/BangBang.app
+
+      - name: Package IPA (ad-hoc signed)
+        id: pkg
+        run: |
+          APP=build/Release-iphoneos/BangBang.app
+          find "$APP/Frameworks" -maxdepth 1 -name '*.framework' -print0 | xargs -0 -n1 codesign --force --sign - --timestamp=none
+          codesign --force --sign - --timestamp=none "$APP"
+          VERSION="1.0.${{ github.run_number }}"
+          rm -rf Payload && mkdir Payload && cp -R "$APP" Payload/
+          IPA="BangBang-$VERSION.ipa"
+          ditto -c -k --sequesterRsrc --keepParent Payload "$IPA" 2>/dev/null || zip -qry "$IPA" Payload
+          ls -lh "$IPA"
+          echo "ipa=$IPA" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: build-log
+          path: xcodebuild.log
+          retention-days: 7
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v${{ steps.pkg.outputs.version }}" "${{ steps.pkg.outputs.ipa }}" \
+            --title "BangBang iOS ${{ steps.pkg.outputs.version }}" \
+            --notes "Cài IPA bằng eSign / TrollStore / Sideloadly. Lần mở đầu tiên app sẽ tự tải ~3 GB dữ liệu game (nên dùng Wi-Fi). Commit: ${GITHUB_SHA:0:7}"

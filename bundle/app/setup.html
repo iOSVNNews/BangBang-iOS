@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>BangBang - Cài dữ liệu</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: #0b1a2b; color: #fff;
+    font-family: -apple-system, system-ui, sans-serif; -webkit-user-select: none; }
+  body { display: flex; align-items: center; justify-content: center;
+    padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
+  .card { width: min(720px, 94vw); background: #13304d; border: 2px solid #2f6ea3;
+    border-radius: 18px; padding: 22px 26px; text-align: center; }
+  h1 { margin: 0 0 6px; font-size: 30px; letter-spacing: 1px; }
+  #msg { font-size: 22px; line-height: 1.4; margin: 10px 0 14px; }
+  #detail { font-size: 18px; color: #bcd6ef; min-height: 26px; margin-bottom: 12px; }
+  .bar { height: 28px; background: #0a1726; border-radius: 14px; overflow: hidden; border: 2px solid #2f6ea3; }
+  .bar > div { height: 100%; width: 0; background: linear-gradient(90deg, #f7a531, #ff6a2b); transition: width .3s; }
+  #pct { font-size: 26px; font-weight: 800; margin-top: 10px; }
+  button { margin-top: 16px; font-size: 24px; font-weight: 800; color: #3a1a00; padding: 14px 34px;
+    border: 0; border-radius: 14px; background: linear-gradient(#ffcf5a, #f7931e); }
+  button[hidden], .hide { display: none !important; }
+  .warn { color: #ffb4a8; }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>BANG BANG</h1>
+  <div id="msg">Đang chuẩn bị…</div>
+  <div id="detail"></div>
+  <div class="bar hide" id="barbox"><div id="bar"></div></div>
+  <div id="pct" class="hide"></div>
+  <button id="start" hidden>Tải dữ liệu</button>
+</div>
+<script>
+const $ = id => document.getElementById(id);
+const gb = n => (n / 1073741824).toFixed(2).replace('.', ',') + ' GB';
+const mb = n => (n / 1048576).toFixed(1).replace('.', ',') + ' MB';
+let busy = false;
+$('start').onclick = async () => {
+  $('start').hidden = true; busy = true;
+  try { await fetch('/__ios/start', {method: 'POST', body: '{}'}); } catch (e) {}
+  busy = false;
+};
+function show(s) {
+  const bar = (p) => { $('barbox').classList.remove('hide'); $('pct').classList.remove('hide');
+    $('bar').style.width = (p * 100).toFixed(1) + '%'; $('pct').textContent = Math.floor(p * 100) + '%'; };
+  const hideBar = () => { $('barbox').classList.add('hide'); $('pct').classList.add('hide'); };
+  $('detail').classList.remove('warn');
+  switch (s.phase) {
+    case 'need_download': {
+      hideBar();
+      const lack = s.free_bytes < s.need_bytes;
+      $('msg').textContent = s.resumed
+        ? 'Tải tiếp phần dữ liệu còn thiếu (' + gb(s.remaining_bytes) + ').'
+        : 'Lần đầu chơi cần tải dữ liệu game: ' + gb(s.total_bytes) + '. Nên dùng Wi-Fi.';
+      $('detail').textContent = 'Máy còn trống ' + gb(s.free_bytes) + ' — cần khoảng ' + gb(s.need_bytes) + '.';
+      if (lack) { $('detail').classList.add('warn'); $('detail').textContent += ' Không đủ chỗ, hãy xoá bớt.'; }
+      $('start').textContent = s.resumed ? 'Tải tiếp' : 'Tải dữ liệu';
+      $('start').hidden = busy;
+      break;
+    }
+    case 'downloading':
+      $('start').hidden = true;
+      $('msg').textContent = 'Đang tải dữ liệu… (phần ' + s.part + '/' + s.part_count + ')';
+      $('detail').textContent = s.note || (gb(s.done_bytes) + ' / ' + gb(s.total_bytes) + ' · ' + mb(s.speed || 0) + '/giây');
+      bar(s.total_bytes ? s.done_bytes / s.total_bytes : 0);
+      break;
+    case 'extracting':
+      $('start').hidden = true;
+      $('msg').textContent = 'Đang giải nén… (phần ' + s.part + '/' + s.part_count + ')';
+      $('detail').textContent = 'Đừng tắt app. ' + s.files_done + ' / ' + s.files_total + ' tệp';
+      bar(s.files_total ? s.files_done / s.files_total : 0);
+      break;
+    case 'starting':
+      hideBar(); $('start').hidden = true;
+      $('msg').textContent = 'Đang mở game…'; $('detail').textContent = '';
+      break;
+    case 'ready':
+      location.replace('/html5/');
+      return;
+    case 'error':
+      hideBar();
+      $('msg').textContent = 'Có lỗi:';
+      $('detail').classList.add('warn'); $('detail').textContent = s.message || '';
+      $('start').textContent = 'Thử lại'; $('start').hidden = busy;
+      break;
+    default:
+      $('msg').textContent = 'Đang chuẩn bị…';
+  }
+}
+async function poll() {
+  try {
+    const r = await fetch('/__ios/status', {cache: 'no-store'});
+    show(await r.json());
+  } catch (e) {
+    $('msg').textContent = 'Đang mở game…'; $('detail').textContent = '';
+  }
+  setTimeout(poll, 600);
+}
+poll();
+</script>
+</body>
+</html>
