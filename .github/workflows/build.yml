@@ -1,10 +1,19 @@
 name: Build IPA
 
+# Tự động giống TFTCoach: mỗi lần push lên main sẽ build và phát hành bản mới
+# (v1.0.<số lần chạy>, file BangBang.ipa, đánh dấu Latest). Mỗi ngày workflow
+# còn kiểm tra repo game gốc; nếu tác giả có commit mới thì tự build lại.
 on:
   workflow_dispatch:
+    inputs:
+      game_ref:
+        description: 'Commit của BangBang_Offline (để trống = mới nhất)'
+        required: false
   push:
     branches: [main]
     paths-ignore: ['**.md']
+  schedule:
+    - cron: '17 20 * * *'   # 03:17 giờ Việt Nam
 
 permissions:
   contents: write
@@ -15,18 +24,47 @@ concurrency:
 
 env:
   GAME_REPO: https://github.com/VuongGiaKayn98/BangBang_Offline
-  GAME_SHA: c1cf0f2bec9a35ee16066c47800703027d9b80e2
   PY_TAG: 3.13-b19
   PY_ASSET: Python-3.13-iOS-support.b19.tar.gz
 
 jobs:
+  prep:
+    name: Check game version
+    runs-on: ubuntu-latest
+    outputs:
+      game_sha: ${{ steps.v.outputs.game_sha }}
+      skip: ${{ steps.v.outputs.skip }}
+    steps:
+      - id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_REF: ${{ github.event.inputs.game_ref }}
+        run: |
+          if [ -n "$INPUT_REF" ]; then
+            GAME_SHA="$INPUT_REF"
+          else
+            GAME_SHA=$(git ls-remote "$GAME_REPO" HEAD | cut -f1)
+          fi
+          echo "Game commit: $GAME_SHA"
+          echo "game_sha=$GAME_SHA" >> "$GITHUB_OUTPUT"
+          SKIP=false
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            LAST=$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .body 2>/dev/null || true)
+            if echo "$LAST" | grep -q "game:$GAME_SHA"; then SKIP=true; echo "Game unchanged, nothing to build"; fi
+          fi
+          echo "skip=$SKIP" >> "$GITHUB_OUTPUT"
+
   packs:
     name: Game data packs
+    needs: prep
+    if: needs.prep.outputs.skip != 'true'
     runs-on: ubuntu-latest
+    env:
+      GAME_SHA: ${{ needs.prep.outputs.game_sha }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Fetch original game (pinned commit)
+      - name: Fetch original game
         run: |
           git init -q game
           git -C game remote add origin "$GAME_REPO"
@@ -38,7 +76,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          SHORT="${GAME_SHA:0:7}"
+          # Pack version follows the www/ folder itself, so a game update that
+          # only touches the server does not make players re-download 3 GB.
+          SHORT=$(git -C game rev-parse HEAD:www | cut -c1-10)
           TAG="res-$SHORT"
           mkdir -p out
           if gh release view "$TAG" >/dev/null 2>&1 && gh release download "$TAG" -p packs.json -D out; then
@@ -49,7 +89,7 @@ jobs:
               "https://github.com/${GITHUB_REPOSITORY}/releases/download/$TAG" 900
             gh release create "$TAG" out/*.zip --latest=false \
               --title "Dữ liệu game $SHORT (app tự tải, không cần tải tay)" \
-              --notes "Gói tài nguyên www của BangBang_Offline commit $SHORT. App BangBang tự tải các file này ở lần mở đầu tiên."
+              --notes "Gói tài nguyên www (tree $SHORT, game commit ${GAME_SHA:0:7}). App BangBang tự tải các file này ở lần mở đầu tiên."
             gh release upload "$TAG" out/packs.json
           fi
           cat out/packs.json | head -c 600
@@ -72,8 +112,10 @@ jobs:
 
   ipa:
     name: Build IPA
-    needs: packs
+    needs: [prep, packs]
     runs-on: macos-15
+    env:
+      GAME_SHA: ${{ needs.prep.outputs.game_sha }}
     steps:
       - uses: actions/checkout@v4
 
@@ -112,8 +154,8 @@ jobs:
           codesign --force --sign - --timestamp=none "$APP"
           VERSION="1.0.${{ github.run_number }}"
           rm -rf Payload && mkdir Payload && cp -R "$APP" Payload/
-          IPA="BangBang-$VERSION.ipa"
-          ditto -c -k --sequesterRsrc --keepParent Payload "$IPA" 2>/dev/null || zip -qry "$IPA" Payload
+          IPA="BangBang.ipa"
+          ditto -c -k --sequesterRsrc --keepParent Payload "$IPA"
           ls -lh "$IPA"
           echo "ipa=$IPA" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
@@ -129,6 +171,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "v${{ steps.pkg.outputs.version }}" "${{ steps.pkg.outputs.ipa }}" \
+          MSG="$(git log -1 --pretty=%s)"
+          printf 'BangBang iOS %s\n\n%s\n\n- BangBang.ipa: cài bằng TrollStore / eSign / Sideloadly.\n- Lần mở đầu app tự tải ~2,9 GB dữ liệu game (nên dùng Wi-Fi).\n- Link luôn trỏ bản mới nhất: https://github.com/%s/releases/latest/download/BangBang.ipa\n\napp:%s game:%s\n' \
+            "${{ steps.pkg.outputs.version }}" "$MSG" "$GITHUB_REPOSITORY" "${GITHUB_SHA:0:7}" "$GAME_SHA" > notes.md
+          gh release create "v${{ steps.pkg.outputs.version }}" BangBang.ipa \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title "BangBang iOS ${{ steps.pkg.outputs.version }}" \
-            --notes "Cài IPA bằng eSign / TrollStore / Sideloadly. Lần mở đầu tiên app sẽ tự tải ~3 GB dữ liệu game (nên dùng Wi-Fi). Commit: ${GITHUB_SHA:0:7}"
+            --notes-file notes.md --latest

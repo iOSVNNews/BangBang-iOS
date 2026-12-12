@@ -52,6 +52,11 @@
     config.allowsInlineMediaPlayback = YES;
     config.mediaTypesRequiringUserActionForPlayback = WKAudiovisualMediaTypeNone;
     config.websiteDataStore = [WKWebsiteDataStore defaultDataStore];
+    NSString *build = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleVersion"] ?: @"0";
+    NSString *versionJS = [NSString stringWithFormat:@"window.__bbAppBuild=%ld;", (long)build.integerValue];
+    [config.userContentController addUserScript:[[WKUserScript alloc] initWithSource:versionJS
+                                                                       injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+                                                                    forMainFrameOnly:YES]];
     NSString *touchPath = [[NSBundle mainBundle] pathForResource:@"touch" ofType:@"js"];
     NSString *touch = touchPath ? [NSString stringWithContentsOfFile:touchPath encoding:NSUTF8StringEncoding error:nil] : nil;
     if (touch.length) {
@@ -212,6 +217,22 @@
 }
 
 #pragma mark - WKWebView
+
+- (void)webView:(WKWebView *)webView decidePolicyForNavigationAction:(WKNavigationAction *)navigationAction
+    decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
+    NSURL *url = navigationAction.request.URL;
+    NSString *scheme = url.scheme.lowercaseString ?: @"";
+    BOOL local = [url.host isEqualToString:@"127.0.0.1"] || [url.host isEqualToString:@"localhost"];
+    BOOL internal = [@[@"about", @"blob", @"data", @"javascript"] containsObject:scheme];
+    BOOL mainFrame = navigationAction.targetFrame == nil || navigationAction.targetFrame.isMainFrame;
+    if (mainFrame && !internal && !local && url) {
+        // Update links (GitHub, TrollStore apple-magnifier://, ...) open outside the game.
+        [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:nil];
+        decisionHandler(WKNavigationActionPolicyCancel);
+        return;
+    }
+    decisionHandler(WKNavigationActionPolicyAllow);
+}
 
 - (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
     self.overlay.hidden = YES;

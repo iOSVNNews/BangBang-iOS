@@ -4,7 +4,8 @@ Chơi **BangBang Offline** ([VuongGiaKayn98/BangBang_Offline](https://github.com
 
 ## Cài đặt
 
-1. Vào mục **Releases**, tải file `BangBang-1.0.x.ipa` mới nhất.
+1. Tải IPA mới nhất (link này luôn trỏ bản mới nhất):
+   https://github.com/iOSVNNews/BangBang-iOS/releases/latest/download/BangBang.ipa
 2. Cài bằng eSign / TrollStore / Sideloadly.
 3. Mở app. Lần đầu bấm **Tải dữ liệu**, app tự tải khoảng 2,9 GB dữ liệu game (nên dùng Wi-Fi). Bị mất mạng thì app sẽ tải tiếp từ chỗ đang dở.
 4. Đăng nhập tài khoản mẫu: `html5_m5_xayda` / `nxAZXXe5MzepFg`.
@@ -18,6 +19,12 @@ Chơi **BangBang Offline** ([VuongGiaKayn98/BangBang_Offline](https://github.com
 - **☰**: menu gồm ẩn/hiện nút điều khiển, web buff (tạo tài khoản, gửi đồ), tải lại trang, xem log.
 
 Save game lưu trong máy. Log nằm trong app **Tệp → Trên iPhone → BangBang → logs**.
+
+## Tự cập nhật
+
+- Mỗi lần push lên `main`, GitHub Actions tự build và phát hành bản mới `v1.0.<số>` (file `BangBang.ipa`, đánh dấu Latest), giống TFTCoach.
+- Mỗi ngày lúc 03:17 (giờ VN), workflow kiểm tra repo game gốc. Nếu tác giả có commit mới thì tự build lại. Gói dữ liệu 2,9 GB chỉ phải tải lại khi thư mục `www/` thay đổi.
+- Trong app, khi có bản mới sẽ hiện thông báo kèm nút **Cài bằng TrollStore** / **Tải IPA**. Cũng có thể kiểm tra bằng nút ☰ → Kiểm tra bản mới.
 
 ## Cách hoạt động
 

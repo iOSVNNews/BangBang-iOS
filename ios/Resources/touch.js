@@ -100,6 +100,13 @@
     #bb-menu button.item.close { background: #6b7d8f; }
     #bb-menu pre { white-space: pre-wrap; word-break: break-all; font-size: .7em; background: #0a1726;
       padding: .5em; border-radius: .4em; max-height: 50vh; overflow: auto; -webkit-user-select: text; user-select: text; }
+    #bb-update { position: fixed; z-index: 2147483003; left: 50%; top: calc(8px * var(--bbs, 1)); transform: translateX(-50%);
+      display: flex; align-items: center; gap: .5em; flex-wrap: wrap; justify-content: center;
+      max-width: 94vw; padding: .5em .8em; border-radius: .7em; background: rgba(12,40,70,.95);
+      border: 2px solid #f7a531; color: #fff; font: 700 calc(16px * var(--bbs, 1)) -apple-system, system-ui, sans-serif; }
+    #bb-update button { font: inherit; font-size: .95em; padding: .35em .7em; border: 0; border-radius: .5em;
+      background: linear-gradient(#ffcf5a, #f7931e); color: #3a1a00; }
+    #bb-update button.later { background: #6b7d8f; color: #fff; }
     #bb-menu .key { font-size: 1em; background: #0a1726; padding: .5em; border-radius: .4em;
       word-break: break-all; -webkit-user-select: text; user-select: text; }
   `;
@@ -151,6 +158,50 @@
     if (!meta) { meta = document.createElement('meta'); meta.name = 'viewport'; document.head.appendChild(meta); }
     meta.content = `width=${width}, initial-scale=${scale}, minimum-scale=${scale}, maximum-scale=${scale}, user-scalable=no`;
     document.documentElement.style.setProperty('--bbs', String(1 / scale));
+  }
+
+  // ---------------------------------------------------------------- updates
+  // Every push to github.com/iOSVNNews/BangBang-iOS publishes a new release
+  // (v1.0.<build>, asset BangBang.ipa). Tell the player when one is newer.
+  const REPO = 'iOSVNNews/BangBang-iOS';
+  async function latestRelease() {
+    const r = await fetch(`https://api.github.com/repos/${REPO}/releases/latest`, {cache: 'no-store'});
+    if (!r.ok) throw new Error('GitHub ' + r.status);
+    const data = await r.json();
+    const build = Number(String(data.tag_name || '').split('.').pop()) || 0;
+    const asset = (data.assets || []).find(a => a.name === 'BangBang.ipa') || (data.assets || []).find(a => /\.ipa$/.test(a.name));
+    return {build, tag: data.tag_name, ipa: asset && asset.browser_download_url, page: data.html_url};
+  }
+  function showUpdate(rel) {
+    if (document.getElementById('bb-update')) return;
+    const box = document.createElement('div');
+    box.id = 'bb-update';
+    box.innerHTML = `<span>Có bản BangBang mới ${rel.tag}</span>
+      <button data-u="troll">Cài bằng TrollStore</button><button data-u="ipa">Tải IPA</button>
+      <button data-u="later" class="later">Để sau</button>`;
+    box.addEventListener('pointerdown', e => e.stopPropagation());
+    box.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const act = e.target?.dataset?.u;
+      if (act === 'troll' && rel.ipa) location.href = 'apple-magnifier://install?url=' + encodeURIComponent(rel.ipa);
+      else if (act === 'ipa') location.href = rel.ipa || rel.page;
+      if (act) box.remove();
+    });
+    document.body.appendChild(box);
+  }
+  async function checkUpdate(manual) {
+    const current = Number(window.__bbAppBuild) || 0;
+    try {
+      if (!manual && sessionStorage.getItem('bb-upd-checked')) return null;
+      sessionStorage.setItem('bb-upd-checked', '1');
+    } catch (e) {}
+    try {
+      const rel = await latestRelease();
+      if (current && rel.build > current) { showUpdate(rel); return 'new'; }
+      return 'same';
+    } catch (e) {
+      return 'error';
+    }
   }
 
   function setup() {
@@ -260,11 +311,12 @@
       }));
     };
     const actions = {
-      main: () => page('Menu', `
+      main: () => page(`Menu · bản 1.0.${window.__bbAppBuild || '?'}`, `
         <button class="item" data-act="toggle">${controlsOn ? 'Ẩn' : 'Hiện'} nút điều khiển</button>
         <button class="item" data-act="game">Về màn hình game</button>
         <button class="item" data-act="buff">Web buff (tạo tài khoản, gửi đồ)</button>
         <button class="item" data-act="reload">Tải lại trang</button>
+        <button class="item" data-act="update">Kiểm tra bản mới</button>
         <button class="item" data-act="log">Xem log (gửi khi báo lỗi)</button>
         <button class="item close" data-act="close">Đóng</button>`),
       toggle: () => {
@@ -273,6 +325,13 @@
         close(); refresh();
       },
       game: () => { location.href = '/html5/'; },
+      update: async () => {
+        page('Cập nhật', '<p>Đang kiểm tra…</p>');
+        const result = await checkUpdate(true);
+        if (result === 'new') { close(); return; }
+        page('Cập nhật', `<p>${result === 'same' ? 'Bạn đang dùng bản mới nhất.' : 'Không kiểm tra được (kiểm tra mạng).'}</p>
+          <button class="item close" data-act="main">Quay lại</button>`);
+      },
       reload: () => { location.reload(); },
       buff: async () => {
         let key = '';
@@ -316,6 +375,7 @@
     }
     setInterval(refresh, 300);
     refresh();
+    if (/^\/html5(\/|$)/.test(location.pathname)) setTimeout(() => { if (!battleVisible()) checkUpdate(false); }, 4000);
   }
 
   if (document.body) setup();
