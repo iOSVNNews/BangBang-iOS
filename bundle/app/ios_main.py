@@ -33,9 +33,18 @@ import zipfile
 from pathlib import Path
 from urllib.parse import urlparse
 
-BUNDLE = Path(os.environ.get('BB_BUNDLE', Path(__file__).resolve().parents[1]))
-HOME = Path(os.environ.get('BB_HOME', Path.home() / 'BangBangHome'))
-DOCS = Path(os.environ.get('BB_DOCS', HOME / 'docs'))
+def _real(path) -> Path:
+    # iOS hands out /var/mobile/... paths, but /var is a symlink to /private/var.
+    # The game server refuses key paths that pass through a symlink, so always
+    # work with the fully resolved path.
+    path = Path(path)
+    path.mkdir(parents=True, exist_ok=True)
+    return path.resolve()
+
+
+BUNDLE = Path(os.environ.get('BB_BUNDLE', Path(__file__).resolve().parents[1])).resolve()
+HOME = _real(os.environ.get('BB_HOME', Path.home() / 'BangBangHome'))
+DOCS = _real(os.environ.get('BB_DOCS', HOME / 'docs'))
 FIRST_PORT = int(os.environ.get('BB_PORT', '19083'))
 APP_DIR = BUNDLE / 'app'
 GAME = BUNDLE / 'game'
