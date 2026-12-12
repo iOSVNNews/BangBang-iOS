@@ -64,8 +64,14 @@ function show(s) {
     case 'downloading':
       $('start').hidden = true;
       $('msg').textContent = 'Đang tải dữ liệu… (phần ' + s.part + '/' + s.part_count + ')';
-      $('detail').textContent = s.note || (gb(s.done_bytes) + ' / ' + gb(s.total_bytes) + ' · ' + mb(s.speed || 0) + '/giây');
+      $('detail').textContent = gb(s.done_bytes) + ' / ' + gb(s.total_bytes) + ' · ' + mb(s.speed || 0) + '/giây'
+        + (s.connections ? ' · ' + s.connections + ' luồng' : '');
       bar(s.total_bytes ? s.done_bytes / s.total_bytes : 0);
+      break;
+    case 'verifying':
+      $('start').hidden = true;
+      $('msg').textContent = 'Đang kiểm tra file… (phần ' + s.part + '/' + s.part_count + ')';
+      $('detail').textContent = 'Đừng tắt app.';
       break;
     case 'extracting':
       $('start').hidden = true;

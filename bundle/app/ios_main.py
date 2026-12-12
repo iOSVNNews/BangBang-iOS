@@ -192,71 +192,148 @@ def sha256_file(path: Path, limit=None) -> 'hashlib._Hash':
 class Progress:
     def __init__(self, total, done):
         self.total, self.done = total, done
+        self.lock = threading.Lock()
         self.window = [(time.monotonic(), done)]
 
     def add(self, count):
-        self.done += count
-        now = time.monotonic()
-        self.window.append((now, self.done))
-        while len(self.window) > 2 and now - self.window[0][0] > 5:
-            self.window.pop(0)
+        with self.lock:
+            self.done += count
+            now = time.monotonic()
+            self.window.append((now, self.done))
+            while len(self.window) > 2 and now - self.window[0][0] > 5:
+                self.window.pop(0)
 
     def speed(self):
-        (t0, b0), (t1, b1) = self.window[0], self.window[-1]
-        return (b1 - b0) / (t1 - t0) if t1 > t0 else 0.0
+        with self.lock:
+            (t0, b0), (t1, b1) = self.window[0], self.window[-1]
+            if time.monotonic() - t1 > 3:
+                return 0.0
+            return (b1 - b0) / (t1 - t0) if t1 > t0 else 0.0
+
+
+SEGMENT = 8 << 20          # each request fetches 8 MB (a fresh connection each time)
+WORKERS = 6                # parallel connections
+STALL_WINDOW = 10          # seconds
+STALL_MIN_BPS = 96 << 10   # below this, drop the connection and reconnect
+SEGMENT_TRIES = 12
+
+
+class Stalled(Exception):
+    pass
+
+
+def _state_load(path: Path):
+    try:
+        return set(json.loads(path.read_text(encoding='utf-8')))
+    except (OSError, ValueError):
+        return None
 
 
 def download_part(part, index, count, progress: Progress, ctx):
+    """Download one pack with several parallel Range requests.
+
+    Slow or throttled connections are dropped and retried (a fresh request
+    also gets a fresh GitHub CDN redirect). Progress survives app restarts:
+    finished 8 MB segments are listed in <name>.state.
+    """
     url = part['url']
     final = DL / part['name']
     tmp = DL / (part['name'] + '.part')
+    state_file = DL / (part['name'] + '.state')
     size, expected = int(part['size']), part['sha256']
     if final.exists() and final.stat().st_size == size:
         return final
-    have = tmp.stat().st_size if tmp.exists() else 0
-    if have > size:
-        tmp.unlink(); have = 0
-    digest = sha256_file(tmp) if have else hashlib.sha256()
-    progress.add(have)
-    failures = 0
-    while have < size:
+    segments = (size + SEGMENT - 1) // SEGMENT
+    done = _state_load(state_file) if tmp.exists() else None
+    if done is None:
+        # No state: either a new download or a .part left by the old
+        # single-connection downloader (a contiguous prefix). Keep the prefix.
+        prefix = tmp.stat().st_size if tmp.exists() else 0
+        prefix = min(prefix, size)
+        done = {i for i in range(segments) if min(size, (i + 1) * SEGMENT) <= prefix}
+    with open(tmp, 'ab') as handle:
+        pass
+    with open(tmp, 'r+b') as handle:
+        handle.truncate(size)
+    done = {i for i in done if 0 <= i < segments}
+    state_lock = threading.Lock()
+
+    def save_state():
+        write_atomic(state_file, json.dumps(sorted(done)))
+
+    save_state()
+    progress.add(sum(min(size, (i + 1) * SEGMENT) - i * SEGMENT for i in done))
+    queue = [i for i in range(segments) if i not in done]
+    queue_lock = threading.Lock()
+    failure = []
+    notes = {'retries': 0}
+
+    def fetch(i):
+        start, stop = i * SEGMENT, min(size, (i + 1) * SEGMENT)
+        pos = start
+        tries = 0
+        while pos < stop:
+            if failure:
+                return
+            request = urllib.request.Request(url, headers={'Range': f'bytes={pos}-{stop - 1}',
+                                                           'User-Agent': 'BangBang-iOS/1.1'})
+            try:
+                with urllib.request.urlopen(request, context=ctx, timeout=20) as response:
+                    if response.status != 206:
+                        raise OSError(f'HTTP {response.status} (no Range support)')
+                    with open(tmp, 'r+b') as handle:
+                        handle.seek(pos)
+                        window_t, window_b = time.monotonic(), 0
+                        while pos < stop:
+                            block = response.read(min(256 << 10, stop - pos))
+                            if not block:
+                                break
+                            handle.write(block)
+                            pos += len(block); window_b += len(block)
+                            progress.add(len(block))
+                            now = time.monotonic()
+                            if now - window_t >= STALL_WINDOW:
+                                if window_b / (now - window_t) < STALL_MIN_BPS:
+                                    raise Stalled(f'{window_b / (now - window_t) / 1024:.0f} KB/s')
+                                window_t, window_b = now, 0
+            except (urllib.error.URLError, OSError, TimeoutError, ssl.SSLError, Stalled) as exc:
+                tries += 1
+                with state_lock:
+                    notes['retries'] += 1
+                print(f'[dl] {part["name"]} seg {i} at {pos - start}/{stop - start}: {exc!r} (try {tries})')
+                if tries >= SEGMENT_TRIES:
+                    failure.append(f'Không tải được {part["name"]}: {exc}')
+                    return
+                time.sleep(0.5 if isinstance(exc, Stalled) else min(20, 2 * tries))
+        with state_lock:
+            done.add(i)
+            save_state()
+
+    def worker():
+        while not failure:
+            with queue_lock:
+                if not queue:
+                    return
+                i = queue.pop(0)
+            fetch(i)
+
+    threads = [threading.Thread(target=worker, daemon=True) for _ in range(min(WORKERS, len(queue)))]
+    for thread in threads:
+        thread.start()
+    while any(thread.is_alive() for thread in threads):
         STATUS.set(phase='downloading', part=index + 1, part_count=count,
-                   done_bytes=progress.done, speed=progress.speed())
-        request = urllib.request.Request(url, headers={'Range': f'bytes={have}-',
-                                                       'User-Agent': 'BangBang-iOS/1.0'})
-        try:
-            with urllib.request.urlopen(request, context=ctx, timeout=30) as response:
-                if have and response.status != 206:
-                    print(f'[dl] server ignored Range for {part["name"]}, restarting part')
-                    progress.add(-have); have = 0; digest = hashlib.sha256()
-                mode = 'ab' if have else 'wb'
-                with open(tmp, mode) as handle:
-                    last = 0.0
-                    while True:
-                        block = response.read(CHUNK)
-                        if not block:
-                            break
-                        handle.write(block); digest.update(block)
-                        have += len(block); progress.add(len(block)); failures = 0
-                        now = time.monotonic()
-                        if now - last > 0.3:
-                            last = now
-                            STATUS.set(phase='downloading', part=index + 1, part_count=count,
-                                       done_bytes=progress.done, speed=progress.speed())
-        except (urllib.error.URLError, OSError, TimeoutError, ssl.SSLError) as exc:
-            failures += 1
-            print(f'[dl] {part["name"]} at {have}/{size}: {exc!r} (try {failures})')
-            if failures >= 8:
-                raise RuntimeError(f'Không tải được {part["name"]}: {exc}') from exc
-            STATUS.set(phase='downloading', part=index + 1, part_count=count,
-                       done_bytes=progress.done, speed=0.0,
-                       note='Mạng chập chờn, đang thử lại…')
-            time.sleep(min(30, 2 * failures))
-            continue
-    if have != size or digest.hexdigest() != expected:
-        tmp.unlink(missing_ok=True)
+                   done_bytes=progress.done, speed=progress.speed(),
+                   connections=sum(t.is_alive() for t in threads))
+        time.sleep(0.4)
+    if failure:
+        raise RuntimeError(failure[0] + ' — bấm Thử lại, app sẽ tải tiếp.')
+    STATUS.set(phase='verifying', part=index + 1, part_count=count)
+    if sha256_file(tmp).hexdigest() != expected:
+        tmp.unlink(missing_ok=True); state_file.unlink(missing_ok=True)
         raise RuntimeError(f'File {part["name"]} bị lỗi khi tải (sai mã kiểm tra). Bấm Thử lại.')
     os.replace(tmp, final)
+    state_file.unlink(missing_ok=True)
+    print(f'[dl] {part["name"]} ok ({notes["retries"]} reconnects)')
     return final
 
 
@@ -286,9 +363,17 @@ def install_resources(manifest):
     WWW.mkdir(parents=True, exist_ok=True)
     DL.mkdir(parents=True, exist_ok=True)
     todo = [p for p in parts if not (WWW / '.parts' / (p['name'] + '.done')).exists()]
-    have_dl = sum((DL / (p['name'])).stat().st_size if (DL / p['name']).exists()
-                  else (DL / (p['name'] + '.part')).stat().st_size if (DL / (p['name'] + '.part')).exists() else 0
-                  for p in todo)
+    def downloaded(p):
+        if (DL / p['name']).exists():
+            return (DL / p['name']).stat().st_size
+        tmp = DL / (p['name'] + '.part')
+        if not tmp.exists():
+            return 0
+        state = _state_load(DL / (p['name'] + '.state'))
+        if state is None:
+            return tmp.stat().st_size  # old single-connection prefix
+        return min(int(p['size']), len(state) * SEGMENT)
+    have_dl = sum(downloaded(p) for p in todo)
     need = sum(int(p['unpacked']) for p in todo) + max([int(p['size']) for p in todo] or [0]) - have_dl
     STATUS.set(phase='need_download', total_bytes=total, need_bytes=max(0, need),
                free_bytes=free_bytes(HOME), parts=len(parts),
